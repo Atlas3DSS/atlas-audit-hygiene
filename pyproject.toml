@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "atlas-audit-hygiene"
+version = "0.1.0"
+description = "Zero-dependency pure-stdlib Python audit and hygiene suite: leak/symlink/FIFO scanner, PNG integrity checker, append-only JSONL hash-chain verifier, and bare python3 -I zero-pyc runner."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = []
+authors = [
+  {name = "Atlas 3D"},
+]
+keywords = [
+  "audit",
+  "hygiene",
+  "security",
+  "png",
+  "hash-chain",
+  "jsonl",
+  "zero-dependency",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Security",
+  "Topic :: Software Development :: Quality Assurance",
+]
+
+[project.scripts]
+atlas-audit-hygiene = "atlas_audit_hygiene.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["atlas_audit_hygiene*"]
