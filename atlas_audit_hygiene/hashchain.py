@@ -3,6 +3,7 @@
 
 Rejects NaN/Infinity/-Infinity constants, duplicate JSON object keys, boolean-as-int sequence numbers,
 broken prev_hash links, tampered payloads, symlinks/FIFOs/hardlinks, and path-traversal escapes.
+Splits JSONL strictly on ASCII LF (`\\n`) so Unicode U+2028/U+2029 inside string values never splits lines.
 """
 
 from __future__ import annotations
@@ -102,14 +103,21 @@ def verify_jsonl_chain(
             raw_text = ""
 
         if not errors:
-            lines = raw_text.splitlines()
+            # Split strictly on ASCII LF (`\n`), never str.splitlines(), so U+2028/U+2029 inside JSON strings stays intact.
+            if raw_text == "":
+                lines: list[str] = []
+            else:
+                body = raw_text[:-1] if raw_text.endswith("\n") else raw_text
+                lines = body.split("\n")
+
             if not lines:
                 if require_nonempty:
                     errors.append("EMPTY_CHAIN_REJECTED")
             else:
                 expected_prev = genesis_hash
                 expected_seq = start_seq
-                for lineno, line in enumerate(lines, start=1):
+                for lineno, raw_line in enumerate(lines, start=1):
+                    line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
                     if not line.strip():
                         errors.append(f"BLANK_LINE_REJECTED: line {lineno}")
                         continue
@@ -181,7 +189,7 @@ def append_jsonl_chain(
     genesis_hash: str = GENESIS_SHA256,
     start_seq: int = 1,
 ) -> dict[str, Any]:
-    """Verify existing chain integrity, append one canonical SHA-256-linked record, and fsync."""
+    """Verify existing chain integrity, ensure trailing LF, append one ASCII-safe canonical SHA-256 record, and fsync."""
     if not isinstance(payload, dict):
         raise TypeError(f"payload must be a dict, got {type(payload).__name__}")
     for reserved in (seq_key, prev_hash_key, hash_key):
@@ -189,6 +197,7 @@ def append_jsonl_chain(
             raise ValueError(f"payload must not pre-populate reserved chain key: {reserved!r}")
 
     p = Path(path)
+    need_leading_lf = False
     if os.path.lexists(p):
         cur = verify_jsonl_chain(
             p,
@@ -203,6 +212,8 @@ def append_jsonl_chain(
             raise ValueError(f"Refusing to append to invalid chain: {cur['errors'][0]}")
         next_seq = cur["last_seq"] + 1
         prev_hash = cur["head_sha256"]
+        existing_bytes = p.read_bytes()
+        need_leading_lf = len(existing_bytes) > 0 and not existing_bytes.endswith(b"\n")
     else:
         p.parent.mkdir(parents=True, exist_ok=True)
         next_seq = start_seq
@@ -212,19 +223,29 @@ def append_jsonl_chain(
     entry[seq_key] = next_seq
     entry[prev_hash_key] = prev_hash
     entry[hash_key] = compute_entry_hash(entry, exclude_keys=(hash_key,))
-    line = json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False) + "\n"
+    # ensure_ascii=True escapes U+2028/U+2029 so every record is strictly single-line JSONL on disk.
+    line = json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False) + "\n"
+    prefix = "\n" if need_leading_lf else ""
 
     with p.open("a", encoding="utf-8") as fh:
-        fh.write(line)
+        fh.write(prefix + line)
         fh.flush()
         os.fsync(fh.fileno())
     return entry
 
 
 def sha256_file(path: Path | str) -> str:
-    """Stream-compute SHA-256 hex digest of a file."""
+    """Stream-compute SHA-256 hex digest of a regular file after non-blocking os.lstat() check."""
+    p = Path(path)
+    if not os.path.lexists(p):
+        raise FileNotFoundError(f"FILE_MISSING: {p.name}")
+    st = os.lstat(p)
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"SYMLINK_REJECTED: {p.name}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"NON_REGULAR_SPECIAL_FILE_REJECTED: {p.name} mode={oct(st.st_mode)}")
     h = hashlib.sha256()
-    with Path(path).open("rb") as fh:
+    with p.open("rb") as fh:
         while True:
             chunk = fh.read(1 << 20)
             if not chunk:
@@ -254,9 +275,22 @@ def verify_sha256sums(
     reject_hardlinks: bool = True,
 ) -> dict[str, Any]:
     """Bidirectionally verify a SHA256SUMS.txt manifest with strict containment and non-blocking lstat."""
-    root = Path(root_dir).resolve()
+    root_in = Path(root_dir)
     errors: list[str] = []
     walked_files: set[str] = set()
+
+    if not os.path.lexists(root_in) or not root_in.is_dir():
+        return {
+            "schema": SCHEMA_SUMS,
+            "root": root_in.name,
+            "passed": False,
+            "status": "SHA256SUMS_FAIL",
+            "verified_files": 0,
+            "n_errors": 1,
+            "errors": ["ROOT_NOT_A_DIRECTORY"],
+        }
+
+    root = root_in.resolve()
 
     def _walk(cur: Path, prefix: str) -> None:
         for ent in sorted(os.scandir(cur), key=lambda e: e.name):
@@ -274,61 +308,68 @@ def verify_sha256sums(
             else:
                 errors.append(f"NON_REGULAR_SPECIAL_FILE_REJECTED: {rel}")
 
-    if not root.is_dir():
-        errors.append("ROOT_NOT_A_DIRECTORY")
-    else:
-        _walk(root, "")
+    _walk(root, "")
 
     sp = root / sums_filename
     n_ok = 0
     hashed_rels: set[str] = set()
-    if not errors and (not os.path.lexists(sp) or not stat.S_ISREG(os.lstat(sp).st_mode)):
+    if not os.path.lexists(sp) or not stat.S_ISREG(os.lstat(sp).st_mode):
         errors.append(f"MISSING_OR_INVALID_SUMS_FILE: {sums_filename}")
-    elif os.path.lexists(sp) and stat.S_ISREG(os.lstat(sp).st_mode):
-        lines = [ln for ln in sp.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        if not lines:
-            errors.append("EMPTY_SHA256SUMS_REJECTED")
-        for ln in lines:
-            parts = ln.split("  ", 1)
-            if len(parts) != 2:
-                errors.append(f"MALFORMED_SHA256SUMS_LINE: {ln[:80]}")
-                continue
-            exp_h, rel = parts[0].strip(), parts[1].strip()
-            if not _SHA_HEX_RE.match(exp_h):
-                errors.append(f"INVALID_SHA256_HEX: {rel}")
-                continue
-            if rel in hashed_rels:
-                errors.append(f"DUPLICATE_ENTRY: {rel}")
-                continue
-            cand = _validate_relative_path(rel, root)
-            if cand is None:
-                errors.append(f"PATH_ESCAPE_REJECTED: {rel}")
-                continue
-            cur_p = root
-            bad = False
-            for comp in Path(rel).parts:
-                cur_p = cur_p / comp
-                if not os.path.lexists(cur_p) or stat.S_ISLNK(os.lstat(cur_p).st_mode):
-                    errors.append(f"MISSING_OR_SYMLINK_COMPONENT: {rel}")
-                    bad = True
-                    break
-            if bad:
-                continue
-            fst = os.lstat(cand)
-            if not stat.S_ISREG(fst.st_mode) or (reject_hardlinks and fst.st_nlink != 1):
-                errors.append(f"NON_REGULAR_OR_HARDLINK_TARGET: {rel}")
-                continue
-            hashed_rels.add(rel)
-            if sha256_file(cand) != exp_h:
-                errors.append(f"SHA256_MISMATCH: {rel}")
-            else:
-                n_ok += 1
+    else:
+        utf8_ok = True
+        try:
+            sums_text = sp.read_bytes().decode("utf-8")
+        except UnicodeDecodeError as exc:
+            errors.append(f"INVALID_UTF8_SHA256SUMS: {exc}")
+            sums_text = ""
+            utf8_ok = False
 
-        expected = walked_files - {sums_filename}
-        if hashed_rels != expected:
-            errors.append(
-                f"BIDIRECTIONAL_MISMATCH: unlisted={sorted(expected - hashed_rels)} extra={sorted(hashed_rels - expected)}"
-            )
+        if utf8_ok:
+            lines = [ln for ln in sums_text.split("\n") if ln.strip()]
+            if not lines:
+                errors.append("EMPTY_SHA256SUMS_REJECTED")
+            for raw_ln in lines:
+                ln = raw_ln[:-1] if raw_ln.endswith("\r") else raw_ln
+                parts = ln.split("  ", 1)
+                if len(parts) != 2:
+                    errors.append(f"MALFORMED_SHA256SUMS_LINE: {ln[:80]}")
+                    continue
+                exp_h, rel = parts[0].strip(), parts[1].strip()
+                if not _SHA_HEX_RE.match(exp_h):
+                    errors.append(f"INVALID_SHA256_HEX: {rel}")
+                    continue
+                if rel in hashed_rels:
+                    errors.append(f"DUPLICATE_ENTRY: {rel}")
+                    continue
+                cand = _validate_relative_path(rel, root)
+                if cand is None:
+                    errors.append(f"PATH_ESCAPE_REJECTED: {rel}")
+                    continue
+                cur_p = root
+                bad = False
+                for comp in Path(rel).parts:
+                    cur_p = cur_p / comp
+                    if not os.path.lexists(cur_p) or stat.S_ISLNK(os.lstat(cur_p).st_mode):
+                        errors.append(f"MISSING_OR_SYMLINK_COMPONENT: {rel}")
+                        bad = True
+                        break
+                if bad:
+                    continue
+                fst = os.lstat(cand)
+                if not stat.S_ISREG(fst.st_mode) or (reject_hardlinks and fst.st_nlink != 1):
+                    errors.append(f"NON_REGULAR_OR_HARDLINK_TARGET: {rel}")
+                    continue
+                hashed_rels.add(rel)
+                if sha256_file(cand) != exp_h:
+                    errors.append(f"SHA256_MISMATCH: {rel}")
+                else:
+                    n_ok += 1
+
+            expected = walked_files - {sums_filename}
+            if hashed_rels != expected:
+                errors.append(
+                    f"BIDIRECTIONAL_MISMATCH: unlisted={sorted(expected - hashed_rels)} extra={sorted(hashed_rels - expected)}"
+                )
 
     passed = len(errors) == 0
     return {

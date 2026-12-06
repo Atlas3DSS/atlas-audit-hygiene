@@ -52,6 +52,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--no-network", action="store_true", help="Disable Tailscale/CGNAT network rules.")
     p_scan.add_argument("--no-png", action="store_true", help="Skip PNG structural/metadata auditing.")
     p_scan.add_argument("--allow-png-metadata", action="store_true", help="Allow non-leaking PNG text/EXIF chunks.")
+    p_scan.add_argument("--allow-unknown-png-chunks", action="store_true", help="Allow non-standard/private PNG chunks.")
     p_scan.add_argument("--allow-hardlinks", action="store_true", help="Allow files with st_nlink > 1.")
     p_scan.add_argument("--reject-empty-dirs", action="store_true", help="Fail on empty subdirectories.")
     p_scan.add_argument("--ignore", action="append", default=[], help="Relative path to ignore (repeatable).")
@@ -63,6 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_png.add_argument("--min-width", type=int, default=1, help="Minimum image width in pixels.")
     p_png.add_argument("--min-height", type=int, default=1, help="Minimum image height in pixels.")
     p_png.add_argument("--allow-metadata", action="store_true", help="Allow non-leaking tEXt/zTXt/iTXt/eXIf chunks.")
+    p_png.add_argument("--allow-unknown-chunks", action="store_true", help="Allow non-standard/private PNG chunks.")
 
     # (c) Strict append-only JSONL hash-chain verifier & appender + SHA256SUMS verifier
     p_cv = sub.add_parser("chain-verify", help="Verify a strict append-only SHA-256 hash-chained JSONL file.")
@@ -112,6 +114,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             check_network=not args.no_network,
             check_png=not args.no_png,
             allow_png_metadata_chunks=args.allow_png_metadata,
+            allow_unknown_png_chunks=args.allow_unknown_png_chunks,
             reject_hardlinks=not args.allow_hardlinks,
             reject_empty_dirs=args.reject_empty_dirs,
             ignore_paths=args.ignore,
@@ -126,6 +129,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 min_width=args.min_width,
                 min_height=args.min_height,
                 allow_metadata_chunks=args.allow_metadata,
+                allow_unknown_chunks=args.allow_unknown_chunks,
                 text_scanner=lambda t, s: scan_text_leaks(t, source_name=s),
             )
             for fp in args.files

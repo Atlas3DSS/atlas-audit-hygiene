@@ -1,19 +1,23 @@
 # SPDX-License-Identifier: MIT
-"""Pure-stdlib PNG integrity, scanline decompression, and metadata chunk auditor.
+"""Pure-stdlib PNG integrity, scanline decompression, and metadata/ancillary chunk auditor.
 
 Validates:
+- Non-blocking os.lstat() regular-file guard (rejects symlinks, FIFOs, sockets, devices)
 - PNG 8-byte signature and chunk framing
 - Per-chunk CRC-32 verification
 - IHDR dimensions, bit depth, color type, and standard compression/filter settings
 - Presence of >= 1 IDAT chunk and bounded zlib decompression (blocking zip bombs)
-- Exact scanline byte length for non-interlaced images
+- Exact scanline byte length for both non-interlaced (0) and Adam7 interlaced (1) images
 - Zero trailing bytes after IEND
 - Detection and bounded text extraction of tEXt, zTXt, iTXt, and eXIf chunks
+- Rejection of unknown/private ancillary chunks (e.g., steganographic/private payload chunks)
 """
 
 from __future__ import annotations
 
 import math
+import os
+import stat
 import struct
 import zlib
 from pathlib import Path
@@ -24,6 +28,12 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 DEFAULT_MAX_DECOMPRESS_BYTES = 64 * 1024 * 1024  # 64 MiB cap
 DEFAULT_MAX_TEXT_DECOMPRESS_BYTES = 16 * 1024 * 1024  # 16 MiB cap for zTXt/iTXt
 METADATA_CHUNK_TYPES: frozenset[bytes] = frozenset({b"tEXt", b"zTXt", b"iTXt", b"eXIf"})
+STANDARD_PNG_CHUNKS: frozenset[bytes] = frozenset({
+    b"IHDR", b"PLTE", b"IDAT", b"IEND",
+    b"tRNS", b"cHRM", b"gAMA", b"iCCP", b"sBIT", b"sRGB",
+    b"bKGD", b"hIST", b"pHYs", b"sPLT", b"tIME",
+    b"tEXt", b"zTXt", b"iTXt", b"eXIf",
+})
 
 # W3C PNG specification: color_type -> (channels, valid_bit_depths)
 _COLOR_TYPE_SPEC: dict[int, tuple[int, frozenset[int]]] = {
@@ -33,6 +43,33 @@ _COLOR_TYPE_SPEC: dict[int, tuple[int, frozenset[int]]] = {
     4: (2, frozenset({8, 16})),            # Grayscale + Alpha
     6: (4, frozenset({8, 16})),            # Truecolor RGBA
 }
+
+# Adam7 interlace passes: (x_start, y_start, x_step, y_step)
+_ADAM7_PASSES: tuple[tuple[int, int, int, int], ...] = (
+    (0, 0, 8, 8),
+    (4, 0, 8, 8),
+    (0, 4, 4, 8),
+    (2, 0, 4, 4),
+    (0, 2, 2, 4),
+    (1, 0, 2, 2),
+    (0, 1, 1, 2),
+)
+
+
+def expected_idat_bytes(width: int, height: int, channels: int, bit_depth: int, interlace: int) -> int:
+    """Compute exact uncompressed IDAT scanline byte length for interlace 0 or Adam7 (interlace 1)."""
+    if interlace == 0:
+        row_bytes = math.ceil((width * channels * bit_depth) / 8)
+        return height * (1 + row_bytes)
+    if interlace != 1:
+        raise ValueError(f"Unsupported PNG interlace method: {interlace}")
+    total = 0
+    for x0, y0, dx, dy in _ADAM7_PASSES:
+        pw = ((width - x0 + dx - 1) // dx) if width > x0 else 0
+        ph = ((height - y0 + dy - 1) // dy) if height > y0 else 0
+        if pw > 0 and ph > 0:
+            total += ph * (1 + math.ceil((pw * channels * bit_depth) / 8))
+    return total
 
 
 def bounded_zlib_decompress(raw: bytes, *, max_bytes: int) -> bytes:
@@ -98,14 +135,16 @@ def audit_png(
     min_width: int = 1,
     min_height: int = 1,
     allow_metadata_chunks: bool = False,
+    allow_unknown_chunks: bool = False,
     max_decompress_bytes: int = DEFAULT_MAX_DECOMPRESS_BYTES,
     max_text_decompress_bytes: int = DEFAULT_MAX_TEXT_DECOMPRESS_BYTES,
     text_scanner: Callable[[str, str], Sequence[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
-    """Verify structural integrity, IDAT scanlines, zero trailing bytes, and metadata chunks of a PNG file."""
+    """Verify structural integrity, IDAT scanlines, zero trailing bytes, and metadata/private chunks of a PNG."""
     png_path = Path(path)
     errors: list[str] = []
     metadata_chunks: list[str] = []
+    unknown_chunks: list[str] = []
     extracted_text: list[dict[str, str]] = []
     text_leaks: list[dict[str, Any]] = []
     width = height = bit_depth = color_type = interlace = 0
@@ -113,6 +152,33 @@ def audit_png(
     n_idat_chunks = 0
     decompressed_bytes = 0
     trailing_bytes = 0
+
+    # Non-blocking os.lstat() guard before opening (blocks symlink/FIFO hang).
+    if not os.path.lexists(png_path):
+        return {
+            "schema": SCHEMA_PNG,
+            "file": png_path.name,
+            "passed": False,
+            "status": "PNG_FAIL",
+            "errors": [f"PNG_MISSING: {png_path.name}"],
+        }
+    st = os.lstat(png_path)
+    if stat.S_ISLNK(st.st_mode):
+        return {
+            "schema": SCHEMA_PNG,
+            "file": png_path.name,
+            "passed": False,
+            "status": "PNG_FAIL",
+            "errors": [f"SYMLINK_REJECTED: {png_path.name}"],
+        }
+    if not stat.S_ISREG(st.st_mode):
+        return {
+            "schema": SCHEMA_PNG,
+            "file": png_path.name,
+            "passed": False,
+            "status": "PNG_FAIL",
+            "errors": [f"NON_REGULAR_SPECIAL_FILE_REJECTED: {png_path.name} mode={oct(st.st_mode)}"],
+        }
 
     try:
         data = png_path.read_bytes()
@@ -154,6 +220,10 @@ def audit_png(
         if stored_crc != calc_crc:
             errors.append(f"CRC_MISMATCH: {ctype.decode('latin-1', errors='replace')}")
 
+        if ctype not in STANDARD_PNG_CHUNKS:
+            cname_u = ctype.decode("latin-1", errors="replace")
+            unknown_chunks.append(cname_u)
+
         if ctype == b"IHDR":
             if n_chunks != 0 or saw_ihdr:
                 errors.append("INVALID_IHDR_PLACEMENT")
@@ -163,6 +233,8 @@ def audit_png(
                 width, height, bit_depth, color_type, comp_m, filt_m, interlace = struct.unpack_from(
                     ">IIBBBBB", body, 0
                 )
+                if width <= 0 or height <= 0:
+                    errors.append(f"INVALID_IHDR_DIMENSIONS: {width}x{height}")
                 if comp_m != 0 or filt_m != 0 or interlace not in (0, 1):
                     errors.append(
                         f"UNSUPPORTED_IHDR_ENCODING: comp={comp_m} filt={filt_m} interlace={interlace}"
@@ -222,23 +294,30 @@ def audit_png(
 
     if n_idat_chunks == 0:
         errors.append("MISSING_IDAT_CHUNKS")
-    elif saw_ihdr and color_type in _COLOR_TYPE_SPEC and bit_depth in _COLOR_TYPE_SPEC[color_type][1]:
+    elif (
+        saw_ihdr
+        and width > 0
+        and height > 0
+        and interlace in (0, 1)
+        and color_type in _COLOR_TYPE_SPEC
+        and bit_depth in _COLOR_TYPE_SPEC[color_type][1]
+    ):
         try:
             raw_pixels = bounded_zlib_decompress(b"".join(idat_parts), max_bytes=max_decompress_bytes)
             decompressed_bytes = len(raw_pixels)
-            if interlace == 0:
-                channels = _COLOR_TYPE_SPEC[color_type][0]
-                row_bytes = math.ceil((width * channels * bit_depth) / 8)
-                expected_bytes = height * (1 + row_bytes)
-                if decompressed_bytes != expected_bytes:
-                    errors.append(
-                        f"IDAT_SCANLINE_SIZE_MISMATCH: got={decompressed_bytes} exp={expected_bytes}"
-                    )
+            channels = _COLOR_TYPE_SPEC[color_type][0]
+            expected_bytes = expected_idat_bytes(width, height, channels, bit_depth, interlace)
+            if decompressed_bytes != expected_bytes:
+                errors.append(
+                    f"IDAT_SCANLINE_SIZE_MISMATCH: got={decompressed_bytes} exp={expected_bytes}"
+                )
         except (zlib.error, ValueError) as exc:
             errors.append(f"IDAT_DECOMPRESS_ERROR: {exc}")
 
     if not allow_metadata_chunks and metadata_chunks:
         errors.append(f"BANNED_METADATA_CHUNKS: {metadata_chunks}")
+    if not allow_unknown_chunks and unknown_chunks:
+        errors.append(f"UNKNOWN_OR_PRIVATE_CHUNKS: {unknown_chunks}")
     if text_leaks:
         errors.append(f"PNG_METADATA_LEAKS: {len(text_leaks)}")
 
@@ -252,11 +331,13 @@ def audit_png(
         "height": height,
         "bit_depth": bit_depth,
         "color_type": color_type,
+        "interlace": interlace,
         "n_chunks": n_chunks,
         "n_idat_chunks": n_idat_chunks,
         "decompressed_bytes": decompressed_bytes,
         "trailing_bytes_after_iend": trailing_bytes,
         "metadata_chunks": metadata_chunks,
+        "unknown_chunks": unknown_chunks,
         "clean_zero_metadata_chunks": len(metadata_chunks) == 0,
         "extracted_text": extracted_text,
         "text_leaks": text_leaks,

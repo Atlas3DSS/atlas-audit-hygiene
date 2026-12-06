@@ -4,6 +4,7 @@
 Executes Python scripts or unittest suites under isolated bare `python3 -I` (without requiring `-B`)
 while enforcing `sys.dont_write_bytecode = True` before any module import, verifying strictly zero
 `.pyc`/`__pycache__` files are created on both writable and chmod 0555/0444 read-only directories.
+All path inputs are guarded with non-blocking os.lstat() so symlinks and FIFOs never hang.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import ast
 import io
 import os
 import runpy
+import stat
 import subprocess
 import sys
 import time
@@ -39,7 +41,7 @@ _ZERO_PYC_BOOTSTRAP = (
 def _find_bytecode_artifacts(dirs: Sequence[Path]) -> set[str]:
     found: set[str] = set()
     for d in dirs:
-        if not d.exists():
+        if not os.path.lexists(d) or not stat.S_ISDIR(os.lstat(d).st_mode):
             continue
         for root, dnames, fnames in os.walk(d):
             if "__pycache__" in dnames:
@@ -60,25 +62,38 @@ def run_zero_pyc(
     extra_env: dict[str, str] | None = None,
     timeout_s: float = 300.0,
 ) -> dict[str, Any]:
-    """Execute a Python script under bare `python3 -I` (no -B) and assert zero .pyc/__pycache__ creation."""
-    target = Path(script_path).resolve()
-    if not target.is_file():
+    """Execute a regular Python script under bare `python3 -I` (no -B) and assert zero .pyc/__pycache__ creation."""
+    raw_target = Path(script_path)
+    if not os.path.lexists(raw_target):
         return {
             "schema": SCHEMA_RUNNER,
-            "script": target.name,
+            "script": raw_target.name,
             "passed": False,
             "status": "RUNNER_FAIL",
             "returncode": 2,
             "pyc_created": [],
             "stdout": "",
-            "stderr": f"Script not found: {target.name}",
+            "stderr": f"Script not found: {raw_target.name}",
+            "elapsed_s": 0.0,
+        }
+    st = os.lstat(raw_target)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return {
+            "schema": SCHEMA_RUNNER,
+            "script": raw_target.name,
+            "passed": False,
+            "status": "RUNNER_FAIL",
+            "returncode": 2,
+            "pyc_created": [],
+            "stdout": "",
+            "stderr": f"Non-regular or symlink script rejected: {raw_target.name}",
             "elapsed_s": 0.0,
         }
 
+    target = raw_target.resolve()
     py = python_exe or sys.executable
     work_dir = Path(cwd).resolve() if cwd is not None else target.parent
     watch: list[Path] = [Path(d).resolve() for d in check_dirs] if check_dirs else [target.parent, work_dir]
-    # Deduplicate watched dirs while preserving order
     unique_watch: list[Path] = []
     for wd in watch:
         if wd not in unique_watch:
@@ -119,37 +134,87 @@ def run_zero_pyc(
 
 
 def scan_pragma_exclusions(paths: Sequence[Path | str]) -> dict[str, Any]:
-    """Use Python's tokenize module to detect `# pragma: no cover` comments (ignoring string literals)."""
+    """Use Python's tokenize module to detect `# pragma: no cover` comments with non-blocking os.lstat() guards.
+
+    Fails closed when any input path is missing, is a symlink or special file (FIFO/socket/device),
+    or when zero Python files are scanned.
+    """
     py_files: list[Path] = []
+    errors: list[str] = []
+
+    if not paths:
+        errors.append("NO_INPUT_PATHS_PROVIDED")
+
+    def _walk_dir(cur: Path) -> None:
+        for ent in sorted(os.scandir(cur), key=lambda e: e.name):
+            if ent.name in (".git", "__pycache__"):
+                continue
+            st_e = os.lstat(ent.path)
+            mode_e = st_e.st_mode
+            if stat.S_ISLNK(mode_e):
+                errors.append(f"SYMLINK_REJECTED: {ent.name}")
+                continue
+            if stat.S_ISDIR(mode_e):
+                _walk_dir(Path(ent.path))
+            elif stat.S_ISREG(mode_e):
+                if ent.name.endswith(".py"):
+                    py_files.append(Path(ent.path))
+            else:
+                errors.append(f"NON_REGULAR_SPECIAL_FILE_REJECTED: {ent.name} mode={oct(mode_e)}")
+
     for raw_p in paths:
-        p = Path(raw_p).resolve()
-        if p.is_dir():
-            for child in sorted(p.rglob("*.py")):
-                if ".git" not in child.parts and "__pycache__" not in child.parts:
-                    py_files.append(child)
-        elif p.is_file() and p.suffix == ".py":
-            py_files.append(p)
+        p = Path(raw_p)
+        if not os.path.lexists(p):
+            errors.append(f"MISSING_PATH: {p.name}")
+            continue
+        st_p = os.lstat(p)
+        if stat.S_ISLNK(st_p.st_mode):
+            errors.append(f"SYMLINK_REJECTED: {p.name}")
+            continue
+        if stat.S_ISDIR(st_p.st_mode):
+            _walk_dir(p)
+        elif stat.S_ISREG(st_p.st_mode):
+            if p.suffix == ".py":
+                py_files.append(p)
+            else:
+                errors.append(f"NON_PYTHON_FILE: {p.name}")
+        else:
+            errors.append(f"NON_REGULAR_SPECIAL_FILE_REJECTED: {p.name} mode={oct(st_p.st_mode)}")
+
+    if len(py_files) == 0:
+        errors.append("ZERO_PYTHON_FILES_SCANNED")
 
     findings: list[dict[str, Any]] = []
     for fpath in py_files:
-        src = fpath.read_text(encoding="utf-8")
-        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
-            if tok.type == tokenize.COMMENT and PRAGMA_TOKEN in tok.string.lower():
-                findings.append({
-                    "file": fpath.name,
-                    "line": tok.start[0],
-                    "comment": tok.string.strip(),
-                })
+        try:
+            src = fpath.read_bytes().decode("utf-8")
+            for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+                if tok.type == tokenize.COMMENT and PRAGMA_TOKEN in tok.string.lower():
+                    findings.append({
+                        "file": fpath.name,
+                        "line": tok.start[0],
+                        "comment": tok.string.strip(),
+                    })
+        except (OSError, UnicodeDecodeError, tokenize.TokenError) as exc:
+            errors.append(f"TOKENIZE_ERROR ({fpath.name}): {exc}")
 
-    passed = len(findings) == 0
+    passed = (len(findings) == 0) and (len(errors) == 0)
+    if passed:
+        status = "ZERO_PRAGMA_OK"
+    elif errors:
+        status = "PRAGMA_SCAN_ERROR"
+    else:
+        status = "PRAGMA_EXCLUSIONS_FOUND"
     return {
         "schema": SCHEMA_RUNNER,
         "check": "TOKENIZE_PRAGMA_SCAN",
         "files_scanned": len(py_files),
         "n_findings": len(findings),
+        "n_errors": len(errors),
         "passed": passed,
-        "status": "ZERO_PRAGMA_OK" if passed else "PRAGMA_EXCLUSIONS_FOUND",
+        "status": status,
         "findings": findings,
+        "errors": errors,
     }
 
 
@@ -188,8 +253,7 @@ def run_strict_trace_coverage(
     threshold: float = 90.0,
 ) -> dict[str, Any]:
     """Run a unittest script under stdlib `trace` and enforce pragma-free executable line coverage."""
-    targets = [Path(p).resolve() for p in target_files]
-    pragma_rep = scan_pragma_exclusions(targets)
+    pragma_rep = scan_pragma_exclusions(target_files)
     if not pragma_rep["passed"]:
         return {
             "schema": SCHEMA_RUNNER,
@@ -200,7 +264,19 @@ def run_strict_trace_coverage(
             "targets": [],
         }
 
-    test_path = Path(test_script).resolve()
+    raw_test = Path(test_script)
+    if not os.path.lexists(raw_test) or stat.S_ISLNK(os.lstat(raw_test).st_mode) or not stat.S_ISREG(os.lstat(raw_test).st_mode):
+        return {
+            "schema": SCHEMA_RUNNER,
+            "status": "FAIL_INVALID_TEST_SCRIPT",
+            "passed": False,
+            "threshold": threshold,
+            "pragma_scan": pragma_rep,
+            "targets": [],
+        }
+
+    targets = [Path(p).resolve() for p in target_files]
+    test_path = raw_test.resolve()
     target_realpaths = {os.path.realpath(str(tp)) for tp in targets}
     target_dirs = {os.path.dirname(tp) for tp in target_realpaths}
     target_stems = {os.path.splitext(os.path.basename(tp))[0] for tp in target_realpaths}

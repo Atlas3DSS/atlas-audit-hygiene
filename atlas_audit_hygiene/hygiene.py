@@ -3,6 +3,8 @@
 
 Walks directory trees strictly with non-blocking os.lstat() so symlinks, named pipes (FIFOs),
 symlinks-to-FIFOs, sockets, and device nodes are rejected immediately without ever blocking on open().
+Scans every non-binary regular file regardless of filename extension (including .pem, id_rsa, .js,
+.rs, .ipynb, .sql, .html, and extensionless files), reporting binary skips separately from scanned files.
 """
 
 from __future__ import annotations
@@ -51,12 +53,9 @@ PII_LEAK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("us_ssn", re.compile(_P_SSN_PII)),
 )
 
-DEFAULT_TEXT_EXTS: frozenset[str] = frozenset({
-    ".md", ".txt", ".json", ".jsonl", ".py", ".sh", ".csv", ".tsv",
-    ".yaml", ".yml", ".toml", ".log", ".ini", ".cfg", ".rst", ".env",
-})
-DEFAULT_SKIP_DIRS: frozenset[str] = frozenset({".git"})
 MAX_GZ_SCAN_BYTES = 64 * 1024 * 1024  # 64 MiB cap on decompressed .gz text
+MAX_TEXT_FILE_BYTES = 16 * 1024 * 1024  # 16 MiB cap on plain text files
+_BINARY_SNIFF_BYTES = 8192
 
 
 def compile_leak_rules(
@@ -91,7 +90,7 @@ def scan_text_leaks(
     )
     allow_res = [re.compile(p) for p in allow_patterns]
     hits: list[dict[str, Any]] = []
-    for lineno, line in enumerate(text.splitlines(), start=1):
+    for lineno, line in enumerate(text.split("\n"), start=1):
         for rule_name, pat in rules:
             for match in pat.finditer(line):
                 val = match.group(0)
@@ -116,9 +115,17 @@ def scan_gzip_leaks(
     extra_rules: Sequence[tuple[str, str]] = (),
     allow_patterns: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
-    """Decompress a .gz file with a strict byte ceiling and scan its UTF-8 text for leaks."""
+    """Non-blocking lstat-guarded gzip decompression with byte ceiling and UTF-8 leak scan."""
     p = Path(gz_path)
     src = source_name or p.name
+    if not os.path.lexists(p):
+        raise FileNotFoundError(f"GZIP_MISSING: {src}")
+    st = os.lstat(p)
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"SYMLINK_REJECTED: {src}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"NON_REGULAR_SPECIAL_FILE_REJECTED: {src} mode={oct(st.st_mode)}")
+
     with gzip.open(p, "rb") as fh:
         raw = fh.read(max_bytes + 1)
     if len(raw) > max_bytes:
@@ -140,36 +147,46 @@ def scan_directory(
     check_network: bool = True,
     check_png: bool = True,
     allow_png_metadata_chunks: bool = False,
+    allow_unknown_png_chunks: bool = False,
     reject_symlinks: bool = True,
     reject_hardlinks: bool = True,
     reject_special_files: bool = True,
     reject_empty_dirs: bool = False,
+    max_text_file_bytes: int = MAX_TEXT_FILE_BYTES,
     skip_dirs: Sequence[str] = (".git",),
     ignore_paths: Sequence[str] = (),
     extra_rules: Sequence[tuple[str, str]] = (),
     allow_patterns: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Perform a full non-blocking os.lstat() hygiene and leak scan over a directory tree."""
-    root = Path(root_dir).resolve()
-    if not root.is_dir():
+    """Perform a full non-blocking os.lstat() hygiene and leak scan over all non-binary files in a directory."""
+    root_input = Path(root_dir)
+    if not os.path.lexists(root_input) or not root_input.is_dir():
         return {
             "schema": SCHEMA_HYGIENE,
-            "root": root.name,
+            "root": root_input.name,
             "passed": False,
             "status": "HYGIENE_VIOLATION",
-            "fs_violations": [f"NOT_A_DIRECTORY: {root.name}"],
-            "bytecode_clutter": [],
-            "leaks": [],
-            "png_failures": [],
             "files_scanned": 0,
+            "n_skipped_binary": 0,
+            "skipped_binary": [],
+            "n_fs_violations": 1,
+            "fs_violations": [f"NOT_A_DIRECTORY: {root_input.name}"],
+            "n_bytecode_clutter": 0,
+            "bytecode_clutter": [],
+            "n_leaks": 0,
+            "leaks": [],
+            "n_png_failures": 0,
+            "png_failures": [],
         }
 
+    root = root_input.resolve()
     skip_set = set(skip_dirs)
     ignore_set = {Path(p).as_posix().lstrip("./") for p in ignore_paths}
     fs_violations: list[str] = []
     bytecode_clutter: list[str] = []
     leaks: list[dict[str, Any]] = []
     png_failures: list[dict[str, Any]] = []
+    skipped_binary: list[str] = []
     files_scanned = 0
 
     def _png_text_cb(txt: str, src: str) -> list[dict[str, Any]]:
@@ -213,12 +230,13 @@ def scan_directory(
                 fs_violations.append(f"HARDLINK_REJECTED: {rel} st_nlink={st.st_nlink}")
 
             fpath = Path(ent.path)
-            files_scanned += 1
             suffix = fpath.suffix.lower()
             if suffix == ".png" and check_png:
+                files_scanned += 1
                 rep = audit_png(
                     fpath,
                     allow_metadata_chunks=allow_png_metadata_chunks,
+                    allow_unknown_chunks=allow_unknown_png_chunks,
                     text_scanner=_png_text_cb,
                 )
                 if rep.get("text_leaks"):
@@ -226,6 +244,7 @@ def scan_directory(
                 if not rep["passed"]:
                     png_failures.append({"file": rel, "errors": rep["errors"]})
             elif suffix == ".gz":
+                files_scanned += 1
                 try:
                     leaks.extend(
                         scan_gzip_leaks(
@@ -239,11 +258,26 @@ def scan_directory(
                     )
                 except (OSError, ValueError) as exc:
                     fs_violations.append(f"GZIP_SCAN_ERROR: {rel}: {exc}")
-            elif suffix in DEFAULT_TEXT_EXTS or fpath.name in ("LICENSE", "Makefile", "Dockerfile", "SHA256SUMS.txt"):
-                txt = fpath.read_text(encoding="utf-8", errors="replace")
+            else:
+                # Sniff NUL bytes to distinguish binary blobs from non-binary UTF-8 files
+                # (covers .pem, id_rsa, .js, .rs, .ipynb, .sql, .html, extensionless files, etc.).
+                with fpath.open("rb") as fh:
+                    head = fh.read(_BINARY_SNIFF_BYTES)
+                    if b"\x00" in head:
+                        skipped_binary.append(rel)
+                        continue
+                    rem_cap = max(0, max_text_file_bytes - len(head))
+                    rest = fh.read(rem_cap + 1)
+                raw_text_bytes = head + rest
+                files_scanned += 1
+                if len(raw_text_bytes) > max_text_file_bytes:
+                    fs_violations.append(
+                        f"TEXT_FILE_EXCEEDS_SCAN_CAP: {rel} limit={max_text_file_bytes}"
+                    )
+                    raw_text_bytes = raw_text_bytes[:max_text_file_bytes]
                 leaks.extend(
                     scan_text_leaks(
-                        txt,
+                        raw_text_bytes.decode("utf-8", errors="replace"),
                         source_name=rel,
                         check_pii=check_pii,
                         check_network=check_network,
@@ -265,6 +299,8 @@ def scan_directory(
         "passed": passed,
         "status": "HYGIENE_OK" if passed else "HYGIENE_VIOLATION",
         "files_scanned": files_scanned,
+        "n_skipped_binary": len(skipped_binary),
+        "skipped_binary": skipped_binary,
         "n_fs_violations": len(fs_violations),
         "fs_violations": fs_violations,
         "n_bytecode_clutter": len(bytecode_clutter),

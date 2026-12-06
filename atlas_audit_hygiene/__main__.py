@@ -1,5 +1,11 @@
 # SPDX-License-Identifier: MIT
-"""Module entrypoint for `python3 -I -B -m atlas_audit_hygiene`."""
+"""Module entrypoint for installed package usage (`python3 -I -B -m atlas_audit_hygiene`).
+
+Note: `python3 -I` strips the current working directory from `sys.path`, so `-m atlas_audit_hygiene`
+requires the package to be installed (and `-B` to prevent CPython from emitting `__init__.pyc` prior
+to module execution). From an uninstalled checkout, invoke `python3 -I atlas_audit_hygiene/cli.py`
+directly for zero `.pyc` emission.
+"""
 
 from __future__ import annotations
 

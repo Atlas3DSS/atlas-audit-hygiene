@@ -4,10 +4,10 @@ Zero-dependency, pure-stdlib Python 3.10+ audit and repository hygiene toolkit (
 
 Provides four self-contained verification primitives that run under isolated bare `python3 -I` with zero third-party packages and zero `.pyc` bytecode emission:
 
-1. **Zero-leak & filesystem hygiene scanner (`atlas_audit_hygiene.hygiene`)** — Non-blocking `os.lstat()` walk rejecting symlinks, named pipes (FIFOs), sockets, hardlinks (`st_nlink > 1`), and `__pycache__`/`.pyc` clutter; scans text, `.gz`, and PNG metadata chunks for unix/Windows user home paths, raw NVIDIA GPU UUIDs, private keys, API tokens, Tailscale/CGNAT addresses, and email/SSN PII.
-2. **PNG integrity & metadata checker (`atlas_audit_hygiene.png_check`)** — Pure-stdlib binary parser verifying PNG signature, chunk CRC-32 checksums, `IHDR` dimensions/encoding, `IDAT` presence and bounded `zlib` scanline decompression, strictly zero trailing bytes after `IEND`, and zero banned metadata chunks (`tEXt`, `zTXt`, `iTXt`, `eXIf`).
-3. **Strict append-only JSONL hash-chain & `SHA256SUMS` verifier (`atlas_audit_hygiene.hashchain`)** — Strict RFC-8259 JSON parser (rejecting `NaN`, `Infinity`, and duplicate keys), SHA-256 hash-chained JSONL ledger appender and verifier (`seq`, `prev_sha256`, `row_sha256`), and bidirectional `SHA256SUMS.txt` containment verifier.
-4. **Bare `python3 -I` zero-`.pyc` runner (`atlas_audit_hygiene.isolated_runner`)** — Executes Python scripts or `unittest` suites under `python3 -I` (without requiring `-B`) with `sys.dont_write_bytecode = True`, asserting zero `.pyc`/`__pycache__` creation on writable and `0555`/`0444` read-only directories, plus a tokenize-based `# pragma: no cover` scanner and stdlib `trace` coverage helper.
+1. **Zero-leak & filesystem hygiene scanner (`atlas_audit_hygiene.hygiene`)** — Non-blocking `os.lstat()` walk rejecting symlinks, named pipes (FIFOs), sockets, hardlinks (`st_nlink > 1`), and `__pycache__`/`.pyc` clutter; scans every non-binary regular file (regardless of extension, including `.pem`, `id_rsa`, `.js`, `.rs`, `.ipynb`, `.sql`, `.html`, extensionless files), `.gz` archives, and PNG metadata chunks for unix/Windows user home paths, raw NVIDIA GPU UUIDs, private keys, API tokens, Tailscale/CGNAT addresses, and email/SSN PII, reporting binary skips separately.
+2. **PNG integrity & metadata checker (`atlas_audit_hygiene.png_check`)** — Non-blocking `os.lstat()` guarded binary parser verifying PNG signature, chunk CRC-32 checksums, `IHDR` dimensions/encoding, `IDAT` presence and bounded `zlib` scanline decompression (both non-interlaced and Adam7 interlaced), strictly zero trailing bytes after `IEND`, zero unknown/private ancillary chunks, and zero banned metadata chunks (`tEXt`, `zTXt`, `iTXt`, `eXIf`).
+3. **Strict append-only JSONL hash-chain & `SHA256SUMS` verifier (`atlas_audit_hygiene.hashchain`)** — Strict RFC-8259 JSON parser (rejecting `NaN`, `Infinity`, and duplicate keys), ASCII-safe SHA-256 hash-chained JSONL appender and LF-strict verifier (`seq`, `prev_sha256`, `row_sha256`, safe for `U+2028`/`U+2029` and missing trailing newlines), and bidirectional `SHA256SUMS.txt` containment verifier.
+4. **Bare `python3 -I` zero-`.pyc` runner (`atlas_audit_hygiene.isolated_runner`)** — Executes Python scripts or `unittest` suites under `python3 -I` (without requiring `-B`) with `sys.dont_write_bytecode = True`, asserting zero `.pyc`/`__pycache__` creation on writable and `0555`/`0444` read-only directories, plus a fail-closed tokenize `# pragma: no cover` scanner and stdlib `trace` coverage helper.
 
 ## 5-Line CLI Quickstart
 
@@ -58,6 +58,8 @@ report = scan_directory(
 ```sh
 python3 -I tests/test_atlas_audit_hygiene.py -v
 ```
+
+Note: direct script execution (`python3 -I atlas_audit_hygiene/cli.py ...` and `python3 -I tests/test_atlas_audit_hygiene.py`) runs from an uninstalled checkout with strictly zero `.pyc` creation. Invoking via `-m` (`python3 -I -B -m atlas_audit_hygiene` or `python3 -B -m unittest discover -s tests`) requires `-B` so CPython does not write module `__pycache__` before module code runs (and an installed package when combining `-I -m`).
 
 ## License
 

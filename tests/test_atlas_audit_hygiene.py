@@ -31,6 +31,8 @@ from atlas_audit_hygiene import (  # noqa: E402
     audit_png,
     bounded_zlib_decompress,
     cli,
+    compute_entry_hash,
+    expected_idat_bytes,
     loads_strict_json,
     run_strict_trace_coverage,
     run_zero_pyc,
@@ -56,16 +58,17 @@ def _build_png(
     bit_depth: int = 8,
     color_type: int = 2,
     comp: int = 0,
+    interlace: int = 0,
     include_idat: bool = True,
     bad_idat_size: bool = False,
     extra_chunks: tuple[tuple[bytes, bytes], ...] = (),
     trailing: bytes = b"",
 ) -> bytes:
     channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color_type, 3)
-    row_bytes = (width * channels * bit_depth + 7) // 8
-    raw_px = b"\x00\x01" if bad_idat_size else (b"\x00" * (height * (1 + row_bytes)))
+    exp_len = expected_idat_bytes(width, height, channels, bit_depth, interlace if interlace in (0, 1) else 0)
+    raw_px = (b"\x00" * max(1, exp_len - 1)) if bad_idat_size else (b"\x00" * exp_len)
     out = bytearray(b"\x89PNG\r\n\x1a\n")
-    out.extend(_make_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, bit_depth, color_type, comp, 0, 0)))
+    out.extend(_make_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, bit_depth, color_type, comp, 0, interlace)))
     for ct, body in extra_chunks:
         out.extend(_make_chunk(ct, body))
     if include_idat:
@@ -538,6 +541,242 @@ class TestIsolatedRunnerAndCLI(unittest.TestCase):
             self.assertFalse(r_hb["passed"])
             self.assertEqual(len(r_hb["png_failures"]), 1)
             self.assertTrue(any("GZIP_SCAN_ERROR" in v for v in r_hb["fs_violations"]))
+
+
+class TestR2AuditRegressions(unittest.TestCase):
+    def test_b1_nonblocking_fifo_and_symlink_to_fifo_guards(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aah_b1_") as td:
+            tdp = Path(td)
+            fifo = tdp / "named_pipe"
+            os.mkfifo(fifo)
+            sym_fifo = tdp / "sym_to_pipe"
+            os.symlink(fifo, sym_fifo)
+
+            fifo_py = tdp / "pipe.py"
+            os.mkfifo(fifo_py)
+            sym_py = tdp / "sym_pipe.py"
+            os.symlink(fifo_py, sym_py)
+
+            clean_py = tdp / "clean.py"
+            clean_py.write_text("x = 1\n", encoding="utf-8")
+
+            sub = tdp / "mixed_dir"
+            sub.mkdir()
+            (sub / "ok.py").write_text("y = 2\n", encoding="utf-8")
+            os.mkfifo(sub / "inner_pipe.py")
+            os.symlink(fifo_py, sub / "inner_sym.py")
+
+            # audit_png must reject FIFO and symlink-to-FIFO without opening
+            r_png_fifo = audit_png(fifo)
+            self.assertFalse(r_png_fifo["passed"])
+            self.assertTrue(any("NON_REGULAR_SPECIAL_FILE_REJECTED" in e for e in r_png_fifo["errors"]))
+            r_png_sym = audit_png(sym_fifo)
+            self.assertFalse(r_png_sym["passed"])
+            self.assertTrue(any("SYMLINK_REJECTED" in e for e in r_png_sym["errors"]))
+
+            # scan_gzip_leaks must reject missing, FIFO, and symlink-to-FIFO without opening
+            with self.assertRaises(FileNotFoundError):
+                scan_gzip_leaks(tdp / "missing.gz")
+            with self.assertRaisesRegex(ValueError, "NON_REGULAR_SPECIAL_FILE_REJECTED"):
+                scan_gzip_leaks(fifo)
+            with self.assertRaisesRegex(ValueError, "SYMLINK_REJECTED"):
+                scan_gzip_leaks(sym_fifo)
+
+            # sha256_file must reject missing, FIFO, and symlink-to-FIFO without opening
+            with self.assertRaises(FileNotFoundError):
+                sha256_file(tdp / "missing.bin")
+            with self.assertRaisesRegex(ValueError, "NON_REGULAR_SPECIAL_FILE_REJECTED"):
+                sha256_file(fifo)
+            with self.assertRaisesRegex(ValueError, "SYMLINK_REJECTED"):
+                sha256_file(sym_fifo)
+
+            # scan_pragma_exclusions must reject FIFO, symlink-to-FIFO, and directory entries without opening
+            r_pr_fifo = scan_pragma_exclusions([fifo_py])
+            self.assertFalse(r_pr_fifo["passed"])
+            self.assertTrue(any("NON_REGULAR_SPECIAL_FILE_REJECTED" in e for e in r_pr_fifo["errors"]))
+            r_pr_sym = scan_pragma_exclusions([sym_py])
+            self.assertFalse(r_pr_sym["passed"])
+            self.assertTrue(any("SYMLINK_REJECTED" in e for e in r_pr_sym["errors"]))
+            r_pr_dir = scan_pragma_exclusions([sub])
+            self.assertFalse(r_pr_dir["passed"])
+            joined_dir = "\n".join(r_pr_dir["errors"])
+            self.assertIn("NON_REGULAR_SPECIAL_FILE_REJECTED", joined_dir)
+            self.assertIn("SYMLINK_REJECTED", joined_dir)
+
+            # run_zero_pyc, run_strict_trace_coverage, and append_jsonl_chain must never open FIFOs
+            self.assertFalse(run_zero_pyc(fifo_py)["passed"])
+            self.assertFalse(run_zero_pyc(sym_py)["passed"])
+            r_cov_fifo = run_strict_trace_coverage(test_script=fifo_py, target_files=[clean_py])
+            self.assertFalse(r_cov_fifo["passed"])
+            self.assertEqual(r_cov_fifo["status"], "FAIL_INVALID_TEST_SCRIPT")
+            with self.assertRaises(ValueError):
+                append_jsonl_chain(fifo, {"op": "blocked"})
+
+    def test_b2_extension_agnostic_text_scan_and_binary_skip_separation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aah_b2_") as td:
+            tdp = Path(td)
+            samples = {
+                "cert.pem": "-----BEG" + "IN RSA PRI" + "VATE KEY-----\n",
+                "id_rsa": "-----BEG" + "IN OPENSSH PRI" + "VATE KEY-----\n",
+                "app.js": "const tok = '" + "gh" + "p_" + ("B" * 36) + "';\n",
+                "main.rs": 'let p = "' + "/ho" + 'me/alice/src/main.rs";\n',
+                "notebook.ipynb": json.dumps({"gpu": "GP" + "U-abcdef01-2345-6789-abcd-ef0123456789"}) + "\n",
+                "dump.sql": "INSERT INTO u VALUES ('" + "admin" + "@internal-corp.io');\n",
+                "index.html": "<p>host=" + "node01." + "ts.net</p>\n",
+            }
+            for fname, body in samples.items():
+                (tdp / fname).write_text(body, encoding="utf-8")
+
+            # Genuine NUL-byte binary file is separated into skipped_binary, not files_scanned
+            (tdp / "weights.bin").write_bytes(b"\x00\x01\x02\x03" + ("/ho" + "me/bin_skip").encode("utf-8"))
+
+            rep = scan_directory(tdp)
+            self.assertFalse(rep["passed"])
+            self.assertEqual(rep["files_scanned"], 7)
+            self.assertEqual(rep["n_skipped_binary"], 1)
+            self.assertEqual(rep["skipped_binary"], ["weights.bin"])
+            self.assertEqual(rep["n_leaks"], 7)
+            hit_sources = {h["source"] for h in rep["leaks"]}
+            self.assertEqual(hit_sources, set(samples.keys()))
+
+            # Non-binary file exceeding max_text_file_bytes fails closed
+            cap_dir = tdp / "cap_check"
+            cap_dir.mkdir()
+            (cap_dir / "big.txt").write_text("A" * 128, encoding="utf-8")
+            rep_cap = scan_directory(cap_dir, max_text_file_bytes=64)
+            self.assertFalse(rep_cap["passed"])
+            self.assertEqual(rep_cap["files_scanned"], 1)
+            self.assertEqual(rep_cap["n_skipped_binary"], 0)
+            self.assertTrue(any("TEXT_FILE_EXCEEDS_SCAN_CAP" in v for v in rep_cap["fs_violations"]))
+
+    def test_b3_pragma_scanner_fails_closed_on_missing_empty_or_non_py(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aah_b3_") as td:
+            tdp = Path(td)
+            empty_dir = tdp / "empty_sub"
+            empty_dir.mkdir()
+            txt_file = tdp / "notes.txt"
+            txt_file.write_text("not python\n", encoding="utf-8")
+
+            r_none = scan_pragma_exclusions([])
+            self.assertFalse(r_none["passed"])
+            self.assertIn("NO_INPUT_PATHS_PROVIDED", r_none["errors"])
+            self.assertIn("ZERO_PYTHON_FILES_SCANNED", r_none["errors"])
+
+            r_miss = scan_pragma_exclusions([tdp / "does_not_exist.py"])
+            self.assertFalse(r_miss["passed"])
+            self.assertTrue(any("MISSING_PATH" in e for e in r_miss["errors"]))
+            self.assertIn("ZERO_PYTHON_FILES_SCANNED", r_miss["errors"])
+
+            r_empty = scan_pragma_exclusions([empty_dir])
+            self.assertFalse(r_empty["passed"])
+            self.assertEqual(r_empty["files_scanned"], 0)
+            self.assertIn("ZERO_PYTHON_FILES_SCANNED", r_empty["errors"])
+
+            r_nonpy = scan_pragma_exclusions([txt_file])
+            self.assertFalse(r_nonpy["passed"])
+            self.assertTrue(any("NON_PYTHON_FILE" in e for e in r_nonpy["errors"]))
+            self.assertIn("ZERO_PYTHON_FILES_SCANNED", r_nonpy["errors"])
+
+            buf1 = io.StringIO()
+            with redirect_stdout(buf1):
+                self.assertEqual(cli.main(["pragmas", str(empty_dir)]), 2)
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                self.assertEqual(cli.main(["pragmas", str(tdp / "does_not_exist.py")]), 2)
+
+    def test_b4_hashchain_unicode_line_separators_and_missing_trailing_lf(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aah_b4_") as td:
+            tdp = Path(td)
+            # 1. append_jsonl_chain escapes U+2028/U+2029 on disk and verifies cleanly
+            c1 = tdp / "escaped.jsonl"
+            append_jsonl_chain(c1, {"note": "line1\u2028line2"})
+            append_jsonl_chain(c1, {"note": "para1\u2029para2"})
+            raw_b = c1.read_bytes()
+            self.assertNotIn("\u2028".encode("utf-8"), raw_b)
+            self.assertNotIn("\u2029".encode("utf-8"), raw_b)
+            r1 = verify_jsonl_chain(c1)
+            self.assertTrue(r1["passed"], msg=r1)
+            self.assertEqual(r1["n_entries"], 2)
+
+            # 2. Raw unescaped UTF-8 U+2028/U+2029 written externally also verifies cleanly (no splitlines())
+            c2 = tdp / "raw_unicode.jsonl"
+            rec1: dict[str, object] = {"seq": 1, "prev_sha256": GENESIS_SHA256, "text": "a\u2028b"}
+            rec1["row_sha256"] = compute_entry_hash(rec1)
+            rec2: dict[str, object] = {"seq": 2, "prev_sha256": rec1["row_sha256"], "text": "c\u2029d"}
+            rec2["row_sha256"] = compute_entry_hash(rec2)
+            raw_jsonl = (
+                json.dumps(rec1, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                + "\n"
+                + json.dumps(rec2, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                + "\n"
+            )
+            c2.write_bytes(raw_jsonl.encode("utf-8"))
+            r2 = verify_jsonl_chain(c2)
+            self.assertTrue(r2["passed"], msg=r2)
+            self.assertEqual(r2["n_entries"], 2)
+            self.assertEqual(r2["head_sha256"], rec2["row_sha256"])
+
+            # 3. Existing chain missing trailing LF gets LF inserted cleanly before appending
+            c3 = tdp / "no_trailing_lf.jsonl"
+            e1 = append_jsonl_chain(c3, {"op": "first"})
+            c3.write_bytes(c3.read_bytes().rstrip(b"\n"))
+            self.assertFalse(c3.read_bytes().endswith(b"\n"))
+            e2 = append_jsonl_chain(c3, {"op": "second"})
+            self.assertEqual(e2["prev_sha256"], e1["row_sha256"])
+            r3 = verify_jsonl_chain(c3)
+            self.assertTrue(r3["passed"], msg=r3)
+            self.assertEqual(r3["n_entries"], 2)
+            self.assertEqual(r3["head_sha256"], e2["row_sha256"])
+
+    def test_c1_verify_sha256sums_invalid_utf8_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aah_c1_") as td:
+            bundle = Path(td) / "corrupt_sums"
+            bundle.mkdir()
+            (bundle / "data.txt").write_text("ok\n", encoding="utf-8")
+            (bundle / "SHA256SUMS.txt").write_bytes(b"\xff\xfe\xfd\x80\x81")
+            rep = verify_sha256sums(bundle)
+            self.assertFalse(rep["passed"])
+            self.assertEqual(rep["status"], "SHA256SUMS_FAIL")
+            self.assertTrue(any("INVALID_UTF8_SHA256SUMS" in e for e in rep["errors"]))
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(cli.main(["sha256sums", str(bundle)]), 2)
+
+    def test_c2_png_unknown_private_chunks_and_adam7_interlaced(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aah_c2_") as td:
+            tdp = Path(td)
+            # 1. Unknown/private ancillary chunk flagged by default, allowed with opt-in flag
+            priv_p = tdp / "priv.png"
+            priv_p.write_bytes(_build_png(16, 16, extra_chunks=((b"prIv", b"opaque_payload"),)))
+            r_priv = audit_png(priv_p)
+            self.assertFalse(r_priv["passed"])
+            self.assertEqual(r_priv["unknown_chunks"], ["prIv"])
+            self.assertTrue(any("UNKNOWN_OR_PRIVATE_CHUNKS" in e for e in r_priv["errors"]))
+            self.assertTrue(audit_png(priv_p, allow_unknown_chunks=True)["passed"])
+
+            b_fail = io.StringIO()
+            with redirect_stdout(b_fail):
+                self.assertEqual(cli.main(["png", str(priv_p)]), 2)
+            b_ok = io.StringIO()
+            with redirect_stdout(b_ok):
+                self.assertEqual(cli.main(["png", str(priv_p), "--allow-unknown-chunks"]), 0)
+
+            # 2. Adam7 interlaced (interlace=1) exact scanline verification across multiple dimensions
+            for w, h, ct, bd in ((13, 9, 2, 8), (1, 1, 6, 8), (3, 5, 0, 1)):
+                adam_p = tdp / f"adam7_{w}x{h}.png"
+                adam_p.write_bytes(_build_png(w, h, color_type=ct, bit_depth=bd, interlace=1))
+                r_adam = audit_png(adam_p)
+                self.assertTrue(r_adam["passed"], msg=r_adam)
+                self.assertEqual(r_adam["interlace"], 1)
+
+            bad_adam_p = tdp / "bad_adam7.png"
+            bad_adam_p.write_bytes(_build_png(13, 9, color_type=2, bit_depth=8, interlace=1, bad_idat_size=True))
+            r_bad_adam = audit_png(bad_adam_p)
+            self.assertFalse(r_bad_adam["passed"])
+            self.assertTrue(any("IDAT_SCANLINE_SIZE_MISMATCH" in e for e in r_bad_adam["errors"]))
+
+            with self.assertRaises(ValueError):
+                expected_idat_bytes(8, 8, 3, 8, 2)
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ from atlas_audit_hygiene.isolated_runner import (
 from atlas_audit_hygiene.png_check import (
     audit_png,
     bounded_zlib_decompress,
+    expected_idat_bytes,
 )
 
 __version__ = "0.1.0"
@@ -42,6 +43,7 @@ __all__ = [
     "bounded_zlib_decompress",
     "compile_leak_rules",
     "compute_entry_hash",
+    "expected_idat_bytes",
     "loads_strict_json",
     "run_strict_trace_coverage",
     "run_zero_pyc",
